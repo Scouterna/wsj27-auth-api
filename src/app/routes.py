@@ -82,6 +82,44 @@ def _end_session() -> JSONResponse:
     return response
 
 
+# How long a client waiting for roles is told to wait before trying again. Well
+# under the role cache's own startup retry, so the first attempt after roles
+# arrive is never far off; the requests in between are cheap, since a client
+# turned away here never reaches the identity provider.
+ROLES_PENDING_RETRY_SECONDS = 5
+
+
+def _roles_pending(*, page: bool) -> Response | None:
+    """A 503 while the role cache has never loaded, else None.
+
+    A token minted now would carry no roles and keep them for its whole
+    lifetime, refused everywhere a role is needed although nothing is wrong
+    with the account. Asking the client to come back shortly costs a few
+    seconds; a role-less token costs minutes.
+
+    Callers check this before anything that spends an upstream credential — the
+    authorization code, the refresh token — so the retry can still use it.
+
+    `page` is for browser navigations: the `Refresh` header makes the browser
+    retry the same URL by itself, so the user lands in the app once roles are
+    in, without having to know to reload.
+    """
+    if roles.cache_loaded():
+        return None
+
+    logger.warning("Roles are not loaded yet; asking the client to retry in %ds", ROLES_PENDING_RETRY_SECONDS)
+    headers = {"Retry-After": str(ROLES_PENDING_RETRY_SECONDS)}
+
+    if page:
+        headers["Refresh"] = str(ROLES_PENDING_RETRY_SECONDS)
+        return PlainTextResponse(
+            "Signing in is not available just yet. This page will try again by itself in a few seconds.",
+            status_code=503,
+            headers=headers,
+        )
+    return JSONResponse({"error": "Roles are not loaded yet"}, status_code=503, headers=headers)
+
+
 @router.get(
     "/login",
     tags=["public"],
@@ -98,6 +136,7 @@ def _end_session() -> JSONResponse:
     responses={
         302: {"description": "Redirect to the identity provider."},
         400: {"description": "`redirect_uri` is missing or its host is not allowed."},
+        503: {"description": "Roles have not been loaded yet. The browser retries by itself after `Retry-After`."},
     },
 )
 async def login(
@@ -107,6 +146,12 @@ async def login(
 ) -> Response:
     if not _redirect_uri_valid(redirect_uri):
         return PlainTextResponse("Invalid redirect URI", status_code=400)
+
+    # Before the IdP round-trip, so the user is not sent through a sign-in that
+    # /callback would then have to turn away. Silent logins too: retrying lands
+    # the user in the app signed in, where failing silently would sign them out.
+    if pending := _roles_pending(page=True):
+        return pending
 
     if settings.FAKE_USER_ID:
         # No IdP round-trip, so no PKCE or state to carry across it: the session
@@ -151,6 +196,7 @@ async def login(
         302: {"description": "Session established; redirect back to the app."},
         400: {"description": "Missing or mismatched login-flow state."},
         502: {"description": "The identity provider rejected the code exchange."},
+        503: {"description": "Roles have not been loaded yet. The browser retries by itself after `Retry-After`."},
     },
 )
 async def callback(request: Request) -> Response:
@@ -193,6 +239,12 @@ async def callback(request: Request) -> Response:
     if not code:
         return PlainTextResponse("Missing authorization code", status_code=400)
 
+    # /login checked this already, but on another replica: this one may just
+    # have started. The code is not exchanged yet, so the browser's retry of
+    # this same URL can still use it while it is valid.
+    if pending := _roles_pending(page=True):
+        return pending
+
     try:
         upstream = await oidc.exchange_code(code=code, code_verifier=code_verifier)
     except oidc.OIDCError as exc:
@@ -228,18 +280,26 @@ async def callback(request: Request) -> Response:
         "Roles are recomputed here, so a role change takes effect within one "
         "token lifetime rather than requiring a fresh login.\n\n"
         "A `401` means the session is over: stop retrying and send the user to "
-        "`/login`."
+        "`/login`. A `503` means roles are still loading: keep the current "
+        "token and try again after `Retry-After`."
     ),
     responses={
         200: {"description": "Refreshed; new cookies set.", "content": {"application/json": {"example": {}}}},
         401: {"description": "No refresh cookie, or the session has ended."},
         502: {"description": "The identity provider could not be reached."},
+        503: {"description": "Roles have not been loaded yet. The session is untouched; retry later."},
     },
 )
 async def refresh(request: Request) -> Response:
     refresh_token = request.cookies.get(constants.REFRESH_TOKEN)
     if not refresh_token:
         return _unauthorized()
+
+    # Before the refresh grant: the IdP may rotate the refresh token on use, and
+    # a new one we then did not hand back would end the session. Every branch
+    # below re-mints with a fresh role lookup, so none can go ahead without roles.
+    if pending := _roles_pending(page=False):
+        return pending
 
     # Checked before everything else, FAKE_USER_ID included: an impersonated
     # session has no Keycloak session behind it, and the fake-user branch would

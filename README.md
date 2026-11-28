@@ -34,7 +34,7 @@ its ID token is kept as the `id_token_hint` for RP-initiated logout.
 |---|---|
 | `GET /login?redirect_uri=…` | Start the login flow. Optional `silent=true` (no prompt) and `locale=sv\|en`. Redirects to Keycloak. |
 | `GET /callback` | Keycloak redirects here. Mints our token, sets cookies, returns the user to `redirect_uri`. |
-| `GET /refresh` | Re-mints the access token from the refresh cookie. `200 {}` on success, `401` when the session is over. **Roles are recomputed here.** |
+| `GET /refresh` | Re-mints the access token from the refresh cookie. `200 {}` on success, `401` when the session is over, `503` while roles are still loading after startup. **Roles are recomputed here.** |
 | `GET /user` | The current user and their roles. `401` if not logged in. |
 | `GET /logout?redirect_uri=…` | Clears cookies and ends the Keycloak session too. |
 | `GET /certs` | Our JWKS — the public half of the signing key. |
@@ -135,8 +135,14 @@ producer and consumer across two repositories.
 
 The map is refreshed every `ROLE_SYNC_INTERVAL_MINUTES`, using `If-None-Match`
 so an unchanged upstream costs a 304 with no body. Lookups never block on that
-fetch: if the cache is cold or the project API is down, users get `DEFAULT_ROLES`
-and login still works.
+fetch: if the project API goes down, the last copy of the map stays in use.
+
+Until the map has loaded once after startup there is no copy to use, and a token
+minted then would carry no roles for its whole lifetime. So `/login`, `/callback`
+and `/refresh` answer `503` with `Retry-After` until it has. On the two browser
+pages a `Refresh` header makes the browser retry by itself, and `refresh.js`
+retries `/refresh` with backoff, so an existing session keeps its current token
+meanwhile. The first fetch is retried every 30 seconds while it fails.
 
 Users are looked up by the `member_no` claim, falling back to `sub`.
 
