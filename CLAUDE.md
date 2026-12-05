@@ -219,9 +219,12 @@ reaches them there first. A new claim or endpoint that nothing reads yet is
 safe to release ahead of them.
 
 Prod runs the version pinned in `../wsj27-infra/k8s/prod/wsj27-auth-api.yaml`.
-ArgoCD applies whatever is on wsj27-infra's `origin/main`. **Pushing a prod pin
-in wsj27-infra is always Håkan's manual step. Agents never push it.** Pushing to
-`dev`, or even to `main`, never touches prod by itself.
+ArgoCD applies whatever is on wsj27-infra's `origin/main`. **Never commit or
+push anything in wsj27-infra from this project.** A release only edits the image
+tag there; Håkan commits and pushes it from the infra project, and his push is
+what rolls staging or prod. Other sessions work in that tree at the same time, so
+run no git command there that changes anything. Pushing to `dev`, or even to
+`main`, never touches prod by itself.
 
 ### Release
 
@@ -266,10 +269,10 @@ A released branch can be deleted once its tag is pushed.
 
 Staging, the prod pin, and the board are in the `release-to-staging` skill:
 staging gets the tag first, and prod gets the same pin once staging accepted it.
-For a prod pin, change only the image tag in `k8s/prod/wsj27-auth-api.yaml`,
-and commit it on wsj27-infra's `main` with a one-line message
-(`chore(k8s): bump wsj27-auth-api to v1.3.0`). **Do not push it.** Tell Håkan
-the commit is ready. His push is what rolls prod.
+For a pin, change only the image tag in `k8s/staging/wsj27-auth-api.yaml` or
+`k8s/prod/wsj27-auth-api.yaml` and **leave it uncommitted**. Tell Håkan the edit
+is ready and suggest a one-line message (`chore(k8s): bump wsj27-auth-api to
+v1.3.0`). He commits and pushes it from the infra project.
 
 ### Recipes
 
