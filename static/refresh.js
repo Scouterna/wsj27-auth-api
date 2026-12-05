@@ -27,11 +27,15 @@
   let inFlight = false;
   // The session is over for good. Nothing restarts the loop once this is set.
   let stopped = false;
-  // An expiry that a successful refresh failed to move forward. A session with a fixed
-  // end (an impersonation) gets access tokens that stop at that end, so in its last
-  // minute every refresh succeeds yet leaves the token inside the threshold. Asking
-  // again at once would then spin, about twenty requests a second, until the end.
-  // Holding the expiry here makes the schedule wait for it instead.
+  // The expiry of a token that was already due when it was issued. A session with a
+  // fixed end (an impersonation) gets access tokens that stop at that end, so in its
+  // last minute every refresh succeeds yet leaves the token inside the threshold.
+  // Asking again at once would then spin, about twenty requests a second, until the
+  // end. Holding the expiry here makes the schedule wait for it instead.
+  //
+  // Judged by the time left, not by whether the expiry moved: the cookie is stamped
+  // from the moment the server answered, so the same fixed end comes back a few
+  // milliseconds later on almost every refresh and looks like progress.
   let finalExpiresAt = null;
 
   // This script is served from <base>/static/refresh.js, so the refresh
@@ -94,7 +98,6 @@
     try {
       console.debug('Requesting token refresh');
 
-      const expiresBefore = getExpiresAt();
       let res;
       try {
         res = await fetch(refreshUrl, { credentials: 'include' });
@@ -124,7 +127,7 @@
 
         const expiresAfter = getExpiresAt();
         finalExpiresAt =
-          expiresAfter !== null && expiresBefore !== null && expiresAfter <= expiresBefore ? expiresAfter : null;
+          expiresAfter !== null && expiresAfter - Date.now() <= REFRESH_THRESHOLD_SECONDS * 1000 ? expiresAfter : null;
         if (finalExpiresAt !== null) {
           console.info(`Session cannot be extended past ${new Date(finalExpiresAt).toISOString()}`);
         }
