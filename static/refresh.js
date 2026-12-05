@@ -27,6 +27,12 @@
   let inFlight = false;
   // The session is over for good. Nothing restarts the loop once this is set.
   let stopped = false;
+  // An expiry that a successful refresh failed to move forward. A session with a fixed
+  // end (an impersonation) gets access tokens that stop at that end, so in its last
+  // minute every refresh succeeds yet leaves the token inside the threshold. Asking
+  // again at once would then spin, about twenty requests a second, until the end.
+  // Holding the expiry here makes the schedule wait for it instead.
+  let finalExpiresAt = null;
 
   // This script is served from <base>/static/refresh.js, so the refresh
   // endpoint is two levels up. Falls back to /auth/refresh if the script's own
@@ -88,6 +94,7 @@
     try {
       console.debug('Requesting token refresh');
 
+      const expiresBefore = getExpiresAt();
       let res;
       try {
         res = await fetch(refreshUrl, { credentials: 'include' });
@@ -114,6 +121,13 @@
       } else {
         consecutiveFailures = 0;
         console.info('Token refreshed successfully');
+
+        const expiresAfter = getExpiresAt();
+        finalExpiresAt =
+          expiresAfter !== null && expiresBefore !== null && expiresAfter <= expiresBefore ? expiresAfter : null;
+        if (finalExpiresAt !== null) {
+          console.info(`Session cannot be extended past ${new Date(finalExpiresAt).toISOString()}`);
+        }
 
         // On first load the page may have rendered before the token existed.
         // Reload once so it picks up the session; the flag cookie stops a loop.
@@ -165,7 +179,13 @@
 
     let refreshIn = expiresAt - Date.now() - REFRESH_THRESHOLD_SECONDS * 1000;
 
-    if (refreshIn <= 0) {
+    if (expiresAt === finalExpiresAt) {
+      // Renewing early cannot help, so wait out the token and try once after it. That
+      // attempt is refused with a 401 and ends the loop, the same way any lapsed session
+      // ends.
+      refreshIn = Math.max(0, expiresAt - Date.now()) + BASE_RETRY_DELAY_MS;
+      console.info(`Session ends at ${new Date(expiresAt).toISOString()} — not refreshing before then`);
+    } else if (refreshIn <= 0) {
       // Inside the threshold, or past the expiry altogether — which is exactly what a
       // tab returning from the background looks like, because the timer that should
       // have renewed the token was throttled or suspended while it was away. The
