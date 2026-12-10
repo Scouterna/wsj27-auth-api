@@ -43,6 +43,11 @@
   // progress. Not by the time left either: a response that was held up (a phone asleep
   // mid-request) also arrives with little time left, yet its session is renewable, and
   // waiting it out would leave the app without a cookie until the next refresh.
+  //
+  // A ScoutID session nearing its maximum lifetime is final by the same test, on
+  // purpose: its refresh token ends before our access token does. One more refresh
+  // would still succeed, but it would mint a token that outlives the IdP's session by
+  // up to a full lifetime, and our tokens vouch for that session, not past it.
   let finalExpiresAt = null;
 
   // This script is served from <base>/static/refresh.js, so the refresh
