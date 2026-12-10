@@ -160,8 +160,9 @@ token against the published JWKS the way a consumer would.
 ## Git workflow
 
 The same model as wsj27-project-api. Currently only one maintainer (Håkan). Two
-long-lived branches, no PRs yet (deliberately deferred — see "Later" below;
-don't assume they're in place). Work is tracked on the shared WSJ27 GitHub
+long-lived branches, no PRs yet (deferred until things stabilize;
+`pull_request` builds already run, and the branch model below already has the
+one-branch-per-merge shape PRs need). Work is tracked on the shared WSJ27 GitHub
 project; how agents use it is in the `github-project` memory of the WSJ27
 parent store, imported by `../CLAUDE.md`.
 
@@ -180,9 +181,8 @@ reaches `main` one feature branch at a time, never as "whatever is in `dev`".
   the real ScoutID. A branch goes here once an app's work that uses it is in
   progress, once an end-to-end check needs the dev environment (see "Testing"),
   or when Håkan asks. Until then it stays on its local branch. Every push to
-  `dev` makes CI publish `:dev`. In the dev environment, ArgoCD Image Updater
-  notices the new image and rolls it out within a few minutes. Nothing else is
-  needed, so no `rollout restart`.
+  `dev` makes CI publish `:dev`, and ArgoCD Image Updater rolls it out in the
+  dev environment within a few minutes. No `rollout restart` needed.
   - `dev` only ever receives **merges**: of feature branches, and of `main`
     after a release. **Never commit directly on `dev`**, not even a small fix.
     A fix to a feature goes on that feature's branch, which is merged into `dev`
@@ -190,8 +190,7 @@ reaches `main` one feature branch at a time, never as "whatever is in `dev`".
     under it along.
   - Taking something back out of `dev` (it isn't wanted after all, or must wait)
     is a `git revert` of its merge commit **on `dev` only**. That revert never
-    reaches `main`, because `dev` is never promoted. If the feature returns
-    later, revert the revert; merging the branch again would do nothing.
+    reaches `main`, because `dev` is never promoted (recipe below).
   - Merge into `dev` with `--no-ff`. When `dev` equals `main`, a plain merge
     fast-forwards and leaves no merge commit to find or revert.
 - **`feat/<issue>-<slug>`** (or `fix/`) — for example `fix/13-roles-not-loaded`.
@@ -219,12 +218,11 @@ reaches them there first. A new claim or endpoint that nothing reads yet is
 safe to release ahead of them.
 
 Prod runs the version pinned in `../wsj27-infra/k8s/prod/wsj27-auth-api.yaml`.
-ArgoCD applies whatever is on wsj27-infra's `origin/main`. **Never commit or
-push anything in wsj27-infra from this project.** A release only edits the image
-tag there; Håkan commits and pushes it from the infra project, and his push is
-what rolls staging or prod. Other sessions work in that tree at the same time, so
-run no git command there that changes anything. Pushing to `dev`, or even to
-`main`, never touches prod by itself.
+ArgoCD applies whatever is on wsj27-infra's `origin/main`. **This repo's sessions
+never touch wsj27-infra**: no manifest edits, not even uncommitted ones, and no
+git command there that changes anything (reading is fine). All staging and prod
+pins are made from the wsj27-infra session. Pushing to `dev`, or even to `main`,
+never touches prod by itself.
 
 ### Release
 
@@ -267,12 +265,8 @@ say so.
 
 A released branch can be deleted once its tag is pushed.
 
-Staging, the prod pin, and the board are in the `release-to-staging` skill:
-staging gets the tag first, and prod gets the same pin once staging accepted it.
-For a pin, change only the image tag in `k8s/staging/wsj27-auth-api.yaml` or
-`k8s/prod/wsj27-auth-api.yaml` and **leave it uncommitted**. Tell Håkan the edit
-is ready and suggest a one-line message (`chore(k8s): bump wsj27-auth-api to
-v1.3.0`). He commits and pushes it from the infra project.
+Handing the tag to the infra session, the smoke test, and the board are in the
+`release-to-staging` skill.
 
 ### Recipes
 
@@ -290,14 +284,12 @@ git checkout -b feat/2-second
 # ...commit... and write "Needs #1" in #2's notes
 ```
 
-**Bring it into dev once it needs to be there, and again after every new commit
-on it:**
+**Bring it into dev (and again after each new commit on it):**
 ```bash
 git checkout dev && git pull
 git merge --no-edit --no-ff feat/9-server-logout
 git push origin dev
 ```
-CI publishes `:dev`, and the dev environment picks it up by itself.
 
 **Take it back out of dev:**
 ```bash
@@ -306,8 +298,8 @@ git log --merges --oneline --grep 'feat/9-server-logout'   # find its merges
 git revert -m 1 <merge>          # newest first, if it was merged more than once
 git push origin dev
 ```
-When it returns: `git revert <that revert>` on `dev`, then merge the branch for
-anything newer.
+When it returns: `git revert <that revert>` on `dev` (merging the branch again
+would do nothing), then merge the branch for anything newer.
 
 **Hotfix straight to prod:**
 ```bash
@@ -318,9 +310,3 @@ git checkout main
 git merge --no-edit hotfix/40-login-thing
 ```
 Run "Release", which ends by merging `main` into `dev`.
-
-### Later (not yet in place)
-
-- Switch `feat/... → main` merges to GitHub PRs once things stabilize — no CI
-  change needed, `pull_request` builds already run. The branch model above
-  already has the shape PRs need: one feature branch per merge into `main`.
