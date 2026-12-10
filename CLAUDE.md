@@ -159,154 +159,19 @@ token against the published JWKS the way a consumer would.
 
 ## Git workflow
 
-The same model as wsj27-project-api. Currently only one maintainer (Håkan). Two
-long-lived branches, no PRs yet (deferred until things stabilize;
-`pull_request` builds already run, and the branch model below already has the
-one-branch-per-merge shape PRs need). Work is tracked on the shared WSJ27 GitHub
-project; how agents use it is in the `github-project` memory of the WSJ27
-parent store, imported by `../CLAUDE.md`.
+The branch model, release steps and recipes are shared with wsj27-project-api and live
+in the parent `../CLAUDE.md` ("Git workflow for wsj27-project-api and wsj27-auth-api"),
+which Claude Code loads automatically. Work is tracked on the shared WSJ27 GitHub
+project; how agents use it is in the `github-project` memory, imported by the same file.
 
-### Branch model
+What is specific to this repo:
 
-The one rule everything else follows from: **`dev` is never promoted.** Code
-reaches `main` one feature branch at a time, never as "whatever is in `dev`".
-
-- **`main`** — production line. Receives only feature branches that were
-  chosen for a release, and `hotfix/...` branches. **Anything that lands on
-  `main` is released at once:** pushed, and tagged with the next `vX.Y.Z` (see
-  "Release" below). `main` is never left ahead of `origin/main` or ahead of its
-  latest tag. The exception is docs-only commits: they may sit on `main`
-  unpushed and untagged, and go out with the next release.
-- **`dev`** — the integration point, where the apps meet this service against
-  the real ScoutID. A branch goes here once an app's work that uses it is in
-  progress, once an end-to-end check needs the dev environment (see "Testing"),
-  or when Håkan asks. Until then it stays on its local branch. Every push to
-  `dev` makes CI publish `:dev`, and ArgoCD Image Updater rolls it out in the
-  dev environment within a few minutes. No `rollout restart` needed.
-  - `dev` only ever receives **merges**: of feature branches, and of `main`
-    after a release. **Never commit directly on `dev`**, not even a small fix.
-    A fix to a feature goes on that feature's branch, which is merged into `dev`
-    again. A commit made on `dev` can't reach `main` without dragging everything
-    under it along.
-  - Taking something back out of `dev` (it isn't wanted after all, or must wait)
-    is a `git revert` of its merge commit **on `dev` only**. That revert never
-    reaches `main`, because `dev` is never promoted (recipe below).
-  - Merge into `dev` with `--no-ff`. When `dev` equals `main`, a plain merge
-    fast-forwards and leaves no merge commit to find or revert.
-- **`feat/<issue>-<slug>`** (or `fix/`) — for example `fix/13-roles-not-loaded`.
-  The issue number in the name is what lets a release go from "issues #9 and
-  #13" to branches. Cut from `main`, so each feature can be released on its own.
-  **Work in progress stays local**: the branch is neither pushed nor merged into
-  `dev` until one of the reasons above applies. From then on it is merged into
-  `dev` again each time it gets more commits. **Keep the branch until it's
-  released**: it is what gets merged into `main`.
-- **Work that depends on unreleased work** — branch from the branch it depends
-  on, not from `main` or `dev`, and say so in the issue's notes ("Needs #1").
-  The dependency then shows in both places, and it's clear at release time that
-  the second can't go without the first. If the dependency was not intended,
-  that's the moment to cut it loose, not at release time.
-- **`hotfix/<issue>-<slug>`** — cut from `main`, for changes that must reach
-  prod without waiting on other work (e.g. a login that is broken in prod).
-  Merged into `main` and released, then `main` is merged into `dev`.
-
-**Changing existing behaviour.** Every app on the shared host reads this
-service's tokens and cookies, so a change to their shape (a claim renamed or
-dropped, a cookie's name or lifetime, an endpoint's response) reaches all of
-them at once. Name such a change in the issue's notes and tell the owners of
-the affected apps (Joakim for Campfire) before it's merged into `dev`, since it
-reaches them there first. A new claim or endpoint that nothing reads yet is
-safe to release ahead of them.
-
-Prod runs the version pinned in `../wsj27-infra/k8s/prod/wsj27-auth-api.yaml`.
-ArgoCD applies whatever is on wsj27-infra's `origin/main`. **This repo's sessions
-never touch wsj27-infra**: no manifest edits, not even uncommitted ones, and no
-git command there that changes anything (reading is fine). All staging and prod
-pins are made from the wsj27-infra session. Pushing to `dev`, or even to `main`,
-never touches prod by itself.
-
-### Release
-
-A release is a list of issues. Each maps to its branch. A branch that was tried
-in `dev` goes out from its own branch, not from `dev`. A branch that never needed
-`dev` can be released straight from its branch once its tests pass, and staging
-is where it is tried.
-
-```bash
-git fetch --all --tags
-git branch -a --merged origin/dev --no-merged origin/main   # what dev has that main lacks
-git branch --no-merged origin/main                          # local branches not yet released
-git merge-base --is-ancestor fix/13-roles-not-loaded origin/dev && echo in dev
-```
-
-The first two commands also list branches without an issue that are waiting to
-go out (see the `untracked-dev-work-gets-skipped` memory). Releasing them is a
-question for Håkan, not automatic.
-
-Merging or committing to `main` happens only when Håkan asks for it. Once he
-has, these steps are part of the same job and need no separate go-ahead:
-
-```bash
-git checkout main && git pull --ff-only
-git merge --no-edit fix/13-roles-not-loaded   # one merge per released branch,
-git merge --no-edit feat/9-server-logout      # dependencies first
-# run the tests
-git push origin main
-git describe --tags --abbrev=0            # last release, e.g. v1.2.0
-git tag -a v1.3.0 -m v1.3.0               # next version, on the commit just pushed
-git push origin v1.3.0
-gh run watch                              # CI publishes :v1.3.0
-git checkout dev && git pull
-git merge --no-edit main && git push origin dev   # dev always contains main
-```
-
-Pick the version from the commits since the last tag. Any `feat` means a minor
-bump, and only fixes or chores mean a patch bump. A major bump needs Håkan to
-say so.
-
-A released branch can be deleted once its tag is pushed.
-
-Handing the tag to the infra session, the smoke test, and the board are in the
-`release-to-staging` skill.
-
-### Recipes
-
-**Start a feature:**
-```bash
-git checkout main && git pull
-git checkout -b feat/9-server-logout
-# ...commit...
-```
-
-**Start one that needs an unreleased feature:**
-```bash
-git checkout feat/1-first && git pull
-git checkout -b feat/2-second
-# ...commit... and write "Needs #1" in #2's notes
-```
-
-**Bring it into dev (and again after each new commit on it):**
-```bash
-git checkout dev && git pull
-git merge --no-edit --no-ff feat/9-server-logout
-git push origin dev
-```
-
-**Take it back out of dev:**
-```bash
-git checkout dev && git pull
-git log --merges --oneline --grep 'feat/9-server-logout'   # find its merges
-git revert -m 1 <merge>          # newest first, if it was merged more than once
-git push origin dev
-```
-When it returns: `git revert <that revert>` on `dev` (merging the branch again
-would do nothing), then merge the branch for anything newer.
-
-**Hotfix straight to prod:**
-```bash
-git checkout main && git pull
-git checkout -b hotfix/40-login-thing
-# ...commit...
-git checkout main
-git merge --no-edit hotfix/40-login-thing
-```
-Run "Release", which ends by merging `main` into `dev`.
+- **When a branch goes into `dev`:** once an app's work that uses it is in progress,
+  once an end-to-end check needs the dev environment (see "Testing"), or when Håkan
+  asks. `dev` is where the apps meet this service against the real ScoutID.
+- **Behaviour changes reach every app at once.** All apps on the shared host read this
+  service's tokens and cookies, so a change to their shape (a claim renamed or dropped,
+  a cookie's name or lifetime, an endpoint's response) is named in the issue's notes and
+  told to the owners of every affected app (Joakim for Campfire) before the merge into
+  `dev`. A new claim or endpoint that nothing reads yet is safe to release ahead of them.
+- A hotfix example: a login that is broken in prod.
