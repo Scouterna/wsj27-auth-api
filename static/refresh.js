@@ -201,8 +201,11 @@
     if (expiresAt === finalExpiresAt) {
       // Renewing early cannot help, so wait out the token and try once after it. That
       // attempt is refused with a 401 and ends the loop, the same way any lapsed session
-      // ends.
-      refreshIn = Math.max(0, expiresAt - Date.now()) + BASE_RETRY_DELAY_MS;
+      // ends. If that attempt fails instead (offline, a 503 while roles load), back off
+      // as anywhere else: a fast browser clock keeps the expiry cookie readable past
+      // the time it names, and without the backoff this branch would retry every second.
+      const backoff = Math.min(BASE_RETRY_DELAY_MS * 2 ** consecutiveFailures, MAX_RETRY_DELAY_MS);
+      refreshIn = Math.max(0, expiresAt - Date.now()) + backoff;
       console.info(`Session ends at ${new Date(expiresAt).toISOString()} — not refreshing before then`);
     } else if (refreshIn <= 0) {
       // Inside the threshold, or past the expiry altogether — which is exactly what a
