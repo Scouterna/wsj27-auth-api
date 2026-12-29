@@ -42,11 +42,11 @@ async def lifespan(app: FastAPI):
     # service.
     init_keys()
 
-    # Same for discovery — except with a fake user, where the IdP is never called
-    # at all, so requiring it to be reachable would defeat the setting. start.py
-    # logs the warning about running that way.
+    # Not awaited: we serve while the IdP is unavailable, and sign-in answers 503
+    # until its settings are in. With a fake user the IdP is never called at all;
+    # start.py logs the warning about running that way.
     if not settings.FAKE_USER_ID:
-        await oidc.init_oidc()
+        oidc.start()
 
     # Not fatal — a half-configured service account only affects that client.
     init_service_clients()
@@ -63,6 +63,7 @@ async def lifespan(app: FastAPI):
     try:
         yield  # FastAPI runs here!
     finally:
+        await oidc.shutdown()
         await roles.shutdown()
 
 
@@ -140,4 +141,13 @@ async def refresh_script() -> FileResponse:
 
 @app.get("/", include_in_schema=False)
 async def health() -> JSONResponse:
-    return JSONResponse({"status": "ok", "service": "wsj27-auth-api", "roles": roles.cache_status()})
+    # Always 200 while we serve, also without the IdP: the probes use this, and
+    # failing them would take our JWKS and /token down along with sign-in.
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "wsj27-auth-api",
+            "idp_loaded": oidc.loaded(),
+            "roles": roles.cache_status(),
+        }
+    )

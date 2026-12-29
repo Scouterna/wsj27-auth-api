@@ -134,8 +134,12 @@ annotation with a regex path; Traefik needs a `stripPrefix` Middleware.
   actively misleading in the other. Report what is actually known — pydantic's
   own missing-field list — rather than guessing a cause.
 - **Fail loudly at startup** for anything that would otherwise fail obscurely
-  later: an unusable signing key, unreachable discovery, a half-configured
-  service account.
+  later: an unusable signing key, a half-configured service account.
+- **Never require another service at startup.** The IdP and project-api run in the
+  same cluster, so a node switch can restart them together with us. We start
+  without them and retry in the background; what needs them answers `503` with
+  `Retry-After` until then, and the JWKS and `/token`, which need neither, work
+  at once. `GET /` stays `200` meanwhile, since the probes use it.
 - Comments explain *why*, not what. Several decisions here look wrong until you
   know the reason, which is what this file and those comments are for.
 - Line length 120, ruff for lint and format.

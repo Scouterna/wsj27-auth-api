@@ -36,12 +36,18 @@ HTTP_TIMEOUT = 10.0
 # stream of junk tokens would turn into a stream of requests to Keycloak.
 JWKS_RELOAD_COOLDOWN_SECONDS = 60.0
 
+# How long to wait between attempts to load Keycloak's settings while none has
+# succeeded. Short, because nobody can sign in meanwhile, and an attempt is one
+# or two small GETs.
+STARTUP_RETRY_SECONDS = 5
+
 _metadata: dict[str, Any] = {}
 _jwks: KeySet | None = None
 # Monotonic time of the last JWKS fetch *attempt*, successful or not, so a
 # Keycloak outage is rate-limited by the cooldown too.
 _jwks_fetched_at = 0.0
 _jwks_lock = asyncio.Lock()
+_load_task: asyncio.Task | None = None
 
 
 class OIDCError(Exception):
@@ -55,7 +61,7 @@ class OIDCError(Exception):
 
 
 async def init_oidc() -> None:
-    """Fetch Keycloak's discovery document and JWKS. Call once at startup."""
+    """Fetch Keycloak's discovery document and JWKS. Raises if either fails."""
     global _metadata
 
     discovery_url = settings.OIDC_SERVER.rstrip("/") + "/.well-known/openid-configuration"
@@ -63,14 +69,77 @@ async def init_oidc() -> None:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
         response = await client.get(discovery_url)
         response.raise_for_status()
-        _metadata = response.json()
+        document = response.json()
 
-    if not _metadata.get("jwks_uri"):
+    if not isinstance(document, dict) or not document.get("jwks_uri"):
         raise OIDCError(f"Discovery document at {discovery_url} has no jwks_uri")
 
+    _metadata = document
     await _fetch_jwks()
 
     logger.info("Discovered upstream OIDC issuer %s", _metadata.get("issuer"))
+
+
+def loaded() -> bool:
+    """Whether Keycloak's settings and keys are in, so sign-in and renewal can work.
+
+    The key set is fetched last, so having it means having the metadata too.
+    """
+    return _jwks is not None
+
+
+async def _load_until_ready() -> None:
+    """Run init_oidc() until it succeeds once.
+
+    Every failure is retried, including those that look permanent: while
+    Keycloak starts, the ingress in front of it may answer 404 or an HTML page,
+    which looks the same as a wrong OIDC_SERVER. The log is what tells them
+    apart, so a reason is logged when it first appears or changes, not on every
+    attempt.
+    """
+    last_reason = None
+
+    while True:
+        try:
+            await init_oidc()
+            return
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+            if reason != last_reason:
+                # Anything but these is a fault of ours and worth a traceback.
+                expected = isinstance(exc, (httpx.HTTPError, ValueError, OIDCError))
+                logger.warning(
+                    "Could not load the identity provider's settings from %s; nobody can sign in until this works. "
+                    "Retrying every %ds: %s",
+                    settings.OIDC_SERVER,
+                    STARTUP_RETRY_SECONDS,
+                    reason,
+                    exc_info=not expected,
+                )
+                last_reason = reason
+
+        await asyncio.sleep(STARTUP_RETRY_SECONDS)
+
+
+def start() -> None:
+    """Start loading Keycloak's settings in the background. Call once at startup.
+
+    Not awaited, so we serve without Keycloak: a node switch can restart both at
+    once, and failing startup then took our JWKS and /token down too, which need
+    nothing from Keycloak. The routes that do need it answer 503 until loaded()
+    (see routes._idp_pending).
+    """
+    global _load_task
+    if _load_task is None:
+        _load_task = asyncio.create_task(_load_until_ready())
+
+
+async def shutdown() -> None:
+    """Stop trying to load Keycloak's settings, if still at it."""
+    global _load_task
+    if _load_task is not None:
+        _load_task.cancel()
+        _load_task = None
 
 
 async def _fetch_jwks() -> None:
