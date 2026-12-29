@@ -34,7 +34,7 @@ its ID token is kept as the `id_token_hint` for RP-initiated logout.
 |---|---|
 | `GET /login?redirect_uri=…` | Start the login flow. Optional `silent=true` (no prompt) and `locale=sv\|en`. Redirects to Keycloak. |
 | `GET /callback` | Keycloak redirects here. Mints our token, sets cookies, returns the user to `redirect_uri`. |
-| `GET /refresh` | Re-mints the access token from the refresh cookie. `200 {}` on success, `401` when the session is over, `503` while roles are still loading after startup. **Roles are recomputed here.** |
+| `GET /refresh` | Re-mints the access token from the refresh cookie. `200 {}` on success, `401` when the session is over, `503` while roles or Keycloak's settings are still loading after startup. **Roles are recomputed here.** |
 | `GET /user` | The current user and their roles. `401` if not logged in. |
 | `GET /logout?redirect_uri=…` | Clears cookies and ends the Keycloak session too. |
 | `GET /certs` | Our JWKS — the public half of the signing key. |
@@ -43,7 +43,7 @@ its ID token is kept as the `id_token_hint` for RP-initiated logout.
 | `POST /token` | Service-account token via the client-credentials grant. For machine callers. |
 | `POST /impersonate` | Become another member, for testing and demos. Only exists when `ALLOW_IMPERSONATION` is set — see [Impersonating another member](#impersonating-another-member-test-environments). |
 | `GET /docs` | Swagger UI (also `/redoc`, `/openapi.json`). |
-| `GET /` | Health check. |
+| `GET /` | Health check. `200` whenever the service runs; `idp_loaded` and `roles` in the body show whether sign-in can work yet. |
 
 `redirect_uri` must be an `https` URL on a host in `ALLOWED_REDIRECT_DOMAINS`, or
 the request is rejected with `400`. Plain `http` is accepted only for `localhost`,
@@ -143,6 +143,13 @@ and `/refresh` answer `503` with `Retry-After` until it has. On the two browser
 pages a `Refresh` header makes the browser retry by itself, and `refresh.js`
 retries `/refresh` with backoff, so an existing session keeps its current token
 meanwhile. The first fetch is retried every 30 seconds while it fails.
+
+The same three endpoints answer `503` in the same way until Keycloak's discovery
+document and keys have loaded once. The service starts without Keycloak and
+retries every 5 seconds, so it recovers by itself when Keycloak is back. A wrong
+`OIDC_SERVER` therefore doesn't stop it from starting either: look for the
+warning in the log. `/certs`, discovery and `/token` need neither roles nor
+Keycloak and work at once.
 
 Users are looked up by the `member_no` claim, falling back to `sub`.
 

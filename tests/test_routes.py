@@ -1,7 +1,8 @@
-"""Sign-in and renewal while the role cache has not loaded yet.
+"""Sign-in and renewal while roles or the identity provider's settings have not loaded yet.
 
 A token minted before the first role fetch carries no roles for its whole
-lifetime, so these routes must turn the client away instead, and do so before
+lifetime, and without the identity provider's settings there is nobody to sign
+in with. These routes must turn the client away instead, and do so before
 spending the authorization code or refresh token the retry will need. The
 upstream calls are replaced with stand-ins that record being reached.
 """
@@ -9,6 +10,7 @@ upstream calls are replaced with stand-ins that record being reached.
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from joserfc.jwk import KeySet
 
 from app import constants, oidc, roles, routes
 
@@ -55,11 +57,20 @@ def not_loaded(monkeypatch):
 @pytest.fixture
 def loaded(monkeypatch):
     monkeypatch.setattr(roles, "_last_refresh", 1.0)
+    monkeypatch.setattr(oidc, "_jwks", KeySet([]))
+
+
+@pytest.fixture
+def idp_not_loaded(monkeypatch):
+    """Roles are in, but the identity provider has not answered since we started."""
+    monkeypatch.setattr(roles, "_last_refresh", 1.0)
+    monkeypatch.setattr(oidc, "_jwks", None)
+    monkeypatch.setattr(oidc, "_metadata", {})
 
 
 def _assert_retry_later(response, *, page):
     assert response.status_code == 503
-    assert response.headers["retry-after"] == str(routes.ROLES_PENDING_RETRY_SECONDS)
+    assert response.headers["retry-after"] == str(routes.PENDING_RETRY_SECONDS)
     assert ("refresh" in response.headers) is page
     # Nothing about the session may change while the client is asked to wait.
     assert "set-cookie" not in response.headers
@@ -106,7 +117,23 @@ def test_login_goes_to_the_idp_once_roles_are_loaded(client, upstream, loaded):
     assert upstream == ["authorize"]
 
 
+def test_login_waits_for_the_idp(client, upstream, idp_not_loaded):
+    _assert_retry_later(client.get("/login", params={"redirect_uri": APP_URL}), page=True)
+    assert upstream == []
+
+
+def test_fake_user_login_does_not_wait_for_the_idp(client, upstream, idp_not_loaded, monkeypatch):
+    monkeypatch.setattr(routes.settings, "FAKE_USER_ID", {"sub": "fake"})
+    monkeypatch.setattr(routes, "_apply_fake_session", lambda response: response)
+    assert client.get("/login", params={"redirect_uri": APP_URL}).headers["location"] == APP_URL
+
+
 # --- /callback ----------------------------------------------------------------
+
+
+def test_callback_waits_for_the_idp_without_spending_the_code(client, upstream, idp_not_loaded):
+    _assert_retry_later(_start_callback(client), page=True)
+    assert upstream == []
 
 
 def test_callback_waits_without_spending_the_code(client, upstream, not_loaded):
@@ -139,3 +166,24 @@ def test_refresh_reaches_the_idp_once_roles_are_loaded(client, upstream, loaded,
     # The stand-in answers invalid_grant, which ends the session.
     assert client.get("/refresh").status_code == 401
     assert upstream == ["refresh"]
+
+
+def test_refresh_waits_for_the_idp_without_spending_the_refresh_token(client, upstream, idp_not_loaded, monkeypatch):
+    monkeypatch.setattr(routes.tokens, "verify_impersonation_token", lambda token: None)
+    client.cookies.set(constants.REFRESH_TOKEN, "upstream-refresh-token")
+    _assert_retry_later(client.get("/refresh"), page=False)
+    assert upstream == []
+
+
+# --- /logout ------------------------------------------------------------------
+
+
+def test_logout_ends_our_session_without_the_idp(client, idp_not_loaded):
+    session = (constants.ACCESS_TOKEN, constants.REFRESH_TOKEN, constants.ID_TOKEN)
+    client.cookies.update(dict.fromkeys(session, "value"))
+    response = client.get("/logout", params={"redirect_uri": APP_URL})
+
+    assert response.headers["location"] == APP_URL
+    deleted = [header for header in response.headers.get_list("set-cookie") if "Max-Age=0" in header]
+    for name in session:
+        assert any(header.startswith(f"{name}=") for header in deleted), name

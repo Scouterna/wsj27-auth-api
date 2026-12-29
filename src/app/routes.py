@@ -82,11 +82,31 @@ def _end_session() -> JSONResponse:
     return response
 
 
-# How long a client waiting for roles is told to wait before trying again. Well
-# under the role cache's own startup retry, so the first attempt after roles
-# arrive is never far off; the requests in between are cheap, since a client
-# turned away here never reaches the identity provider.
-ROLES_PENDING_RETRY_SECONDS = 5
+# How long a client turned away while we are still loading is told to wait before
+# trying again. No longer than our own retries (oidc and roles), so the first
+# attempt after everything is in is never far off; the requests in between are
+# cheap, since a client turned away here never reaches the identity provider.
+PENDING_RETRY_SECONDS = 5
+
+
+def _retry_later(reason: str, *, page: bool) -> Response:
+    """A 503 asking the client to come back shortly.
+
+    `page` is for browser navigations: the `Refresh` header makes the browser
+    retry the same URL by itself, so the user lands in the app once we are
+    ready, without having to know to reload.
+    """
+    logger.warning("%s; asking the client to retry in %ds", reason, PENDING_RETRY_SECONDS)
+    headers = {"Retry-After": str(PENDING_RETRY_SECONDS)}
+
+    if page:
+        headers["Refresh"] = str(PENDING_RETRY_SECONDS)
+        return PlainTextResponse(
+            "Signing in is temporarily unavailable. This page will try again by itself in a few seconds.",
+            status_code=503,
+            headers=headers,
+        )
+    return JSONResponse({"error": reason}, status_code=503, headers=headers)
 
 
 def _roles_pending(*, page: bool) -> Response | None:
@@ -99,25 +119,22 @@ def _roles_pending(*, page: bool) -> Response | None:
 
     Callers check this before anything that spends an upstream credential — the
     authorization code, the refresh token — so the retry can still use it.
-
-    `page` is for browser navigations: the `Refresh` header makes the browser
-    retry the same URL by itself, so the user lands in the app once roles are
-    in, without having to know to reload.
     """
     if roles.cache_loaded():
         return None
+    return _retry_later("Roles are not loaded yet", page=page)
 
-    logger.warning("Roles are not loaded yet; asking the client to retry in %ds", ROLES_PENDING_RETRY_SECONDS)
-    headers = {"Retry-After": str(ROLES_PENDING_RETRY_SECONDS)}
 
-    if page:
-        headers["Refresh"] = str(ROLES_PENDING_RETRY_SECONDS)
-        return PlainTextResponse(
-            "Signing in is not available just yet. This page will try again by itself in a few seconds.",
-            status_code=503,
-            headers=headers,
-        )
-    return JSONResponse({"error": "Roles are not loaded yet"}, status_code=503, headers=headers)
+def _idp_pending(*, page: bool) -> Response | None:
+    """A 503 while the identity provider's settings have never loaded, else None.
+
+    We start without them when the identity provider is down (see oidc.start).
+    Like _roles_pending, checked before a credential is spent. Not checked for
+    fake and impersonated sessions, which never involve the identity provider.
+    """
+    if oidc.loaded():
+        return None
+    return _retry_later("The identity provider is not available yet", page=page)
 
 
 @router.get(
@@ -136,7 +153,12 @@ def _roles_pending(*, page: bool) -> Response | None:
     responses={
         302: {"description": "Redirect to the identity provider."},
         400: {"description": "`redirect_uri` is missing or its host is not allowed."},
-        503: {"description": "Roles have not been loaded yet. The browser retries by itself after `Retry-After`."},
+        503: {
+            "description": (
+                "Still waiting for roles or the identity provider after startup. "
+                "The browser retries by itself after `Retry-After`."
+            )
+        },
     },
 )
 async def login(
@@ -158,6 +180,9 @@ async def login(
         # is established here and the browser goes straight back to the app.
         logger.warning("FAKE_USER_ID is set: signing in without the identity provider")
         return _apply_fake_session(RedirectResponse(redirect_uri, status_code=REDIRECT_STATUS))
+
+    if pending := _idp_pending(page=True):
+        return pending
 
     code_verifier, code_challenge = oidc.generate_pkce_pair()
     state = oidc.generate_state()
@@ -196,7 +221,12 @@ async def login(
         302: {"description": "Session established; redirect back to the app."},
         400: {"description": "Missing or mismatched login-flow state."},
         502: {"description": "The identity provider rejected the code exchange."},
-        503: {"description": "Roles have not been loaded yet. The browser retries by itself after `Retry-After`."},
+        503: {
+            "description": (
+                "Still waiting for roles or the identity provider after startup. "
+                "The browser retries by itself after `Retry-After`."
+            )
+        },
     },
 )
 async def callback(request: Request) -> Response:
@@ -242,7 +272,7 @@ async def callback(request: Request) -> Response:
     # /login checked this already, but on another replica: this one may just
     # have started. The code is not exchanged yet, so the browser's retry of
     # this same URL can still use it while it is valid.
-    if pending := _roles_pending(page=True):
+    if pending := _roles_pending(page=True) or _idp_pending(page=True):
         return pending
 
     try:
@@ -280,14 +310,19 @@ async def callback(request: Request) -> Response:
         "Roles are recomputed here, so a role change takes effect within one "
         "token lifetime rather than requiring a fresh login.\n\n"
         "A `401` means the session is over: stop retrying and send the user to "
-        "`/login`. A `503` means roles are still loading: keep the current "
-        "token and try again after `Retry-After`."
+        "`/login`. A `503` means this service is still waiting for roles or the "
+        "identity provider after startup: keep the current token and try again "
+        "after `Retry-After`."
     ),
     responses={
         200: {"description": "Refreshed; new cookies set.", "content": {"application/json": {"example": {}}}},
         401: {"description": "No refresh cookie, or the session has ended."},
         502: {"description": "The identity provider could not be reached."},
-        503: {"description": "Roles have not been loaded yet. The session is untouched; retry later."},
+        503: {
+            "description": (
+                "Still waiting for roles or the identity provider after startup. The session is untouched; retry later."
+            )
+        },
     },
 )
 async def refresh(request: Request) -> Response:
@@ -329,6 +364,9 @@ async def refresh(request: Request) -> Response:
         # Re-mint from the same claims. Roles are looked up again, so a role
         # change still lands within one token lifetime as it does for real users.
         return _apply_fake_session(JSONResponse({}))
+
+    if pending := _idp_pending(page=False):
+        return pending
 
     try:
         upstream = await oidc.refresh_tokens(refresh_token)
@@ -557,6 +595,8 @@ async def logout(
             )
             if end_session_url:
                 target = end_session_url
+            else:
+                logger.warning("No end-session endpoint known; logging out locally, the IdP session stays open")
         except Exception:
             # Never strand the user on an error page once their session is gone.
             logger.exception("Could not build end-session URL; falling back to a local logout")
