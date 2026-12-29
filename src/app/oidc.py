@@ -262,29 +262,39 @@ async def _token_request(data: dict[str, str]) -> dict[str, Any]:
     if not endpoint:
         raise OIDCError("Upstream metadata has no token_endpoint")
 
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
-        response = await client.post(
-            endpoint,
-            data=data,
-            # client_secret_basic: the client id and secret go in the
-            # Authorization header, which is Keycloak's default for a
-            # confidential client.
-            auth=(settings.OIDC_CLIENT_ID, settings.OIDC_CLIENT_SECRET),
-            headers={"Accept": "application/json"},
-        )
+    try:
+        async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+            response = await client.post(
+                endpoint,
+                data=data,
+                # client_secret_basic: the client id and secret go in the
+                # Authorization header, which is Keycloak's default for a
+                # confidential client.
+                auth=(settings.OIDC_CLIENT_ID, settings.OIDC_CLIENT_SECRET),
+                headers={"Accept": "application/json"},
+            )
+    except httpx.HTTPError as exc:
+        # The type is named because httpx's timeouts often carry no message.
+        raise OIDCError(f"Could not reach the token endpoint at {endpoint}: {type(exc).__name__}: {exc}") from exc
+
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
 
     if response.status_code >= 400:
         error_code = None
         description = response.text
-        try:
-            body = response.json()
+        if isinstance(body, dict):
             error_code = body.get("error")
             description = body.get("error_description", description)
-        except ValueError:
-            pass
         raise OIDCError(f"Token endpoint returned {response.status_code}: {description}", error=error_code)
 
-    return response.json()
+    if not isinstance(body, dict):
+        # The body is left out of the message: it should have held tokens.
+        raise OIDCError(f"Token endpoint returned {response.status_code} without a JSON object")
+
+    return body
 
 
 async def exchange_code(*, code: str, code_verifier: str) -> dict[str, Any]:
