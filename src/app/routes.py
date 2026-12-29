@@ -88,8 +88,10 @@ def _end_session() -> JSONResponse:
 # cheap, since a client turned away here never reaches the identity provider.
 PENDING_RETRY_SECONDS = 5
 
+SIGN_IN_UNAVAILABLE = "Signing in is temporarily unavailable."
 
-def _retry_later(reason: str, *, page: bool) -> Response:
+
+def _retry_later(reason: str, *, page: bool, page_text: str = SIGN_IN_UNAVAILABLE) -> Response:
     """A 503 asking the client to come back shortly.
 
     `page` is for browser navigations: the `Refresh` header makes the browser
@@ -102,7 +104,7 @@ def _retry_later(reason: str, *, page: bool) -> Response:
     if page:
         headers["Refresh"] = str(PENDING_RETRY_SECONDS)
         return PlainTextResponse(
-            "Signing in is temporarily unavailable. This page will try again by itself in a few seconds.",
+            f"{page_text} This page will try again by itself in a few seconds.",
             status_code=503,
             headers=headers,
         )
@@ -125,7 +127,7 @@ def _roles_pending(*, page: bool) -> Response | None:
     return _retry_later("Roles are not loaded yet", page=page)
 
 
-def _idp_pending(*, page: bool) -> Response | None:
+def _idp_pending(*, page: bool, page_text: str = SIGN_IN_UNAVAILABLE) -> Response | None:
     """A 503 while the identity provider's settings have never loaded, else None.
 
     We start without them when the identity provider is down (see oidc.start).
@@ -134,7 +136,7 @@ def _idp_pending(*, page: bool) -> Response | None:
     """
     if oidc.loaded():
         return None
-    return _retry_later("The identity provider is not available yet", page=page)
+    return _retry_later("The identity provider is not available yet", page=page, page_text=page_text)
 
 
 @router.get(
@@ -572,6 +574,12 @@ async def token(
     responses={
         302: {"description": "Logged out; redirect onward."},
         400: {"description": "`redirect_uri` is missing or its host is not allowed."},
+        503: {
+            "description": (
+                "Still waiting for the identity provider after startup, so its session cannot be ended yet. "
+                "Nothing is cleared; the browser retries by itself after `Retry-After`."
+            )
+        },
     },
 )
 async def logout(
@@ -584,6 +592,14 @@ async def logout(
     # Read before clearing — it is the hint the IdP needs below.
     id_token = request.cookies.get(constants.ID_TOKEN)
 
+    # Before clearing anything: a local logout would look complete, yet leave the
+    # IdP session open with its hint gone, and the next login would sign the same
+    # user back in. Without a hint there is no IdP session of ours to wait for, and
+    # with a fake user the settings never load: a hint left from before is ignored.
+    if id_token and not settings.FAKE_USER_ID:
+        if pending := _idp_pending(page=True, page_text="You are not logged out yet."):
+            return pending
+
     target = redirect_uri
     if id_token:
         # Clearing our cookies only ends the local session; without this the IdP
@@ -595,8 +611,6 @@ async def logout(
             )
             if end_session_url:
                 target = end_session_url
-            else:
-                logger.warning("No end-session endpoint known; logging out locally, the IdP session stays open")
         except Exception:
             # Never strand the user on an error page once their session is gone.
             logger.exception("Could not build end-session URL; falling back to a local logout")

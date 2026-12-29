@@ -36,7 +36,7 @@ its ID token is kept as the `id_token_hint` for RP-initiated logout.
 | `GET /callback` | Keycloak redirects here. Mints our token, sets cookies, returns the user to `redirect_uri`. |
 | `GET /refresh` | Re-mints the access token from the refresh cookie. `200 {}` on success, `401` when the session is over, `503` while roles or Keycloak's settings are still loading after startup. **Roles are recomputed here.** |
 | `GET /user` | The current user and their roles. `401` if not logged in. |
-| `GET /logout?redirect_uri=…` | Clears cookies and ends the Keycloak session too. |
+| `GET /logout?redirect_uri=…` | Clears cookies and ends the Keycloak session too. `503` while Keycloak's settings are still loading after startup. |
 | `GET /certs` | Our JWKS — the public half of the signing key. |
 | `GET /.well-known/openid-configuration` | Our discovery document. |
 | `GET /static/refresh.js` | Client-side auto-refresh loop for consumer apps to embed. |
@@ -148,7 +148,9 @@ The same three endpoints answer `503` in the same way until Keycloak's discovery
 document and keys have loaded once. The service starts without Keycloak and
 retries every 5 seconds, so it recovers by itself when Keycloak is back. A wrong
 `OIDC_SERVER` therefore doesn't stop it from starting either: look for the
-warning in the log. `/certs`, discovery and `/token` need neither roles nor
+warning in the log. `/logout` waits in the same way when there is a Keycloak
+session to end: a local logout alone would let the next login sign the same user
+straight back in. `/certs`, discovery and `/token` need neither roles nor
 Keycloak and work at once.
 
 Users are looked up by the `member_no` claim, falling back to `sub`.

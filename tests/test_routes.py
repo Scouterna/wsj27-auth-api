@@ -178,12 +178,47 @@ def test_refresh_waits_for_the_idp_without_spending_the_refresh_token(client, up
 # --- /logout ------------------------------------------------------------------
 
 
-def test_logout_ends_our_session_without_the_idp(client, idp_not_loaded):
-    session = (constants.ACCESS_TOKEN, constants.REFRESH_TOKEN, constants.ID_TOKEN)
+SESSION = (constants.ACCESS_TOKEN, constants.REFRESH_TOKEN, constants.ID_TOKEN)
+
+
+def _logout(client, session):
     client.cookies.update(dict.fromkeys(session, "value"))
-    response = client.get("/logout", params={"redirect_uri": APP_URL})
+    return client.get("/logout", params={"redirect_uri": APP_URL})
+
+
+def _assert_cleared(response):
+    deleted = [header for header in response.headers.get_list("set-cookie") if "Max-Age=0" in header]
+    for name in SESSION:
+        assert any(header.startswith(f"{name}=") for header in deleted), name
+
+
+def test_logout_waits_for_the_idp_without_clearing_the_session(client, idp_not_loaded):
+    response = _logout(client, SESSION)
+
+    _assert_retry_later(response, page=True)
+    assert "not logged out yet" in response.text
+
+
+def test_logout_without_an_idp_session_does_not_wait(client, idp_not_loaded):
+    """A fake or impersonated session has no ID token, so there is nothing to end at the IdP."""
+    response = _logout(client, (constants.ACCESS_TOKEN, constants.REFRESH_TOKEN))
 
     assert response.headers["location"] == APP_URL
-    deleted = [header for header in response.headers.get_list("set-cookie") if "Max-Age=0" in header]
-    for name in session:
-        assert any(header.startswith(f"{name}=") for header in deleted), name
+    _assert_cleared(response)
+
+
+def test_fake_user_logout_does_not_wait_for_an_idp_that_never_loads(client, idp_not_loaded, monkeypatch):
+    """A browser can still hold an ID token from before the fake user was turned on."""
+    monkeypatch.setattr(routes.settings, "FAKE_USER_ID", {"sub": "fake"})
+    response = _logout(client, SESSION)
+
+    assert response.headers["location"] == APP_URL
+    _assert_cleared(response)
+
+
+def test_logout_ends_both_sessions_once_the_idp_is_loaded(client, loaded, monkeypatch):
+    monkeypatch.setattr(oidc, "_metadata", {"end_session_endpoint": "https://idp.example.test/end"})
+    response = _logout(client, SESSION)
+
+    assert response.headers["location"].startswith("https://idp.example.test/end?")
+    _assert_cleared(response)
