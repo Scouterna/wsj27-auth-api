@@ -59,7 +59,7 @@ Prefix `wsj27-auth_`, all `Path=/`, `SameSite=Lax`, `Secure` unless
 | `access-token` | **our** re-signed JWT | yes |
 | `refresh-token` | Keycloak's refresh token | yes |
 | `id-token` | Keycloak's ID token (logout hint) | yes |
-| `refresh-expires-at` | ms epoch | **no** — lets a page see that a session can be refreshed |
+| `refresh-expires-at` | ms epoch | **no** — lets a page see that a session can be refreshed; `refresh.js` treats an access token that expires with it as the session's last |
 | `expires-at` | ms epoch | **no** — `refresh.js` reads it |
 | `oidc-code-verifier`, `oidc-state`, `oidc-nonce`, `redirect-uri` | login round-trip only, 30 min | yes |
 
@@ -291,6 +291,10 @@ identical on every replica.
   There is no in-process state otherwise, so the service scales horizontally.
 - Every host in `ALLOWED_REDIRECT_DOMAINS` must also be registered as a valid
   post-logout redirect URI on the Keycloak client, or logout will strand users.
+- Keep `ACCESS_TOKEN_TTL_SECONDS` well below the Keycloak realm's SSO Session
+  Idle (the default 300 s against Keycloak's 30 min is fine). `refresh.js` treats
+  an access token that expires with the refresh token as the session's last, so
+  when the two lifetimes are about equal every session ends after one token.
 - CI (`.github/workflows/build-and-publish.yml`) builds and publishes the image
   on pushes to `main` and `dev`. It does not run the tests in `tests/`; run them
   locally with `uv run pytest`.

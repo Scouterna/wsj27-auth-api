@@ -11,12 +11,16 @@
  */
 (() => {
   const EXPIRES_AT_COOKIE = 'wsj27-auth_expires-at';
+  const REFRESH_EXPIRES_AT_COOKIE = 'wsj27-auth_refresh-expires-at';
   const RELOAD_FLAG_COOKIE = 'wsj27-auth_reload-flag';
   const REFRESH_THRESHOLD_SECONDS = 60;
   const RELOAD_FLAG_SECONDS = 120; // Lifetime of the loop-prevention cookie
   const BASE_RETRY_DELAY_MS = 1000;
   const MAX_RETRY_DELAY_MS = 30_000;
   const PREVENTED_RECHECK_MS = 5000;
+  // The server computes the two expiries in whole seconds at slightly different
+  // moments, so a token that ends with its session can still come out a second short.
+  const FINAL_TOKEN_TOLERANCE_MS = 2000;
 
   let consecutiveFailures = 0;
   // The one scheduled refresh, so a wake-up check can replace it instead of stacking a
@@ -27,15 +31,23 @@
   let inFlight = false;
   // The session is over for good. Nothing restarts the loop once this is set.
   let stopped = false;
-  // The expiry of a token that was already due when it was issued. A session with a
-  // fixed end (an impersonation) gets access tokens that stop at that end, so in its
-  // last minute every refresh succeeds yet leaves the token inside the threshold.
-  // Asking again at once would then spin, about twenty requests a second, until the
-  // end. Holding the expiry here makes the schedule wait for it instead.
+  // The expiry of a token that reaches the end of its session, so that no refresh can
+  // extend it. A session with a fixed end (an impersonation) gets access tokens that
+  // stop at that end, so in its last minute every refresh succeeds yet leaves the token
+  // inside the threshold. Asking again at once would then spin, about twenty requests a
+  // second, until the end. Holding the expiry here makes the schedule wait for it.
   //
-  // Judged by the time left, not by whether the expiry moved: the cookie is stamped
-  // from the moment the server answered, so the same fixed end comes back a few
-  // milliseconds later on almost every refresh and looks like progress.
+  // Judged by comparing the token's expiry with the session's, both stamped by the
+  // server in the same response. Not by whether the expiry moved: the same fixed end
+  // comes back a few milliseconds later on almost every refresh and looks like
+  // progress. Not by the time left either: a response that was held up (a phone asleep
+  // mid-request) also arrives with little time left, yet its session is renewable, and
+  // waiting it out would leave the app without a cookie until the next refresh.
+  //
+  // A ScoutID session nearing its maximum lifetime is final by the same test, on
+  // purpose: its refresh token ends before our access token does. One more refresh
+  // would still succeed, but it would mint a token that outlives the IdP's session by
+  // up to a full lifetime, and our tokens vouch for that session, not past it.
   let finalExpiresAt = null;
 
   // This script is served from <base>/static/refresh.js, so the refresh
@@ -65,11 +77,15 @@
     document.cookie = `${RELOAD_FLAG_COOKIE}=1; expires=${expires}; path=/`;
   }
 
-  function getExpiresAt() {
-    const raw = readCookie(EXPIRES_AT_COOKIE);
+  function readTimestampCookie(name) {
+    const raw = readCookie(name);
     if (!raw) return null;
-    const expiresAt = parseInt(raw, 10);
-    return Number.isNaN(expiresAt) ? null : expiresAt;
+    const value = parseInt(raw, 10);
+    return Number.isNaN(value) ? null : value;
+  }
+
+  function getExpiresAt() {
+    return readTimestampCookie(EXPIRES_AT_COOKIE);
   }
 
   async function refresh(isInitialLoad = false) {
@@ -126,8 +142,13 @@
         console.info('Token refreshed successfully');
 
         const expiresAfter = getExpiresAt();
+        const sessionExpiresAt = readTimestampCookie(REFRESH_EXPIRES_AT_COOKIE);
         finalExpiresAt =
-          expiresAfter !== null && expiresAfter - Date.now() <= REFRESH_THRESHOLD_SECONDS * 1000 ? expiresAfter : null;
+          expiresAfter !== null &&
+          sessionExpiresAt !== null &&
+          expiresAfter >= sessionExpiresAt - FINAL_TOKEN_TOLERANCE_MS
+            ? expiresAfter
+            : null;
         if (finalExpiresAt !== null) {
           console.info(`Session cannot be extended past ${new Date(finalExpiresAt).toISOString()}`);
         }
@@ -185,8 +206,11 @@
     if (expiresAt === finalExpiresAt) {
       // Renewing early cannot help, so wait out the token and try once after it. That
       // attempt is refused with a 401 and ends the loop, the same way any lapsed session
-      // ends.
-      refreshIn = Math.max(0, expiresAt - Date.now()) + BASE_RETRY_DELAY_MS;
+      // ends. If that attempt fails instead (offline, a 503 while roles load), back off
+      // as anywhere else: a fast browser clock keeps the expiry cookie readable past
+      // the time it names, and without the backoff this branch would retry every second.
+      const backoff = Math.min(BASE_RETRY_DELAY_MS * 2 ** consecutiveFailures, MAX_RETRY_DELAY_MS);
+      refreshIn = Math.max(0, expiresAt - Date.now()) + backoff;
       console.info(`Session ends at ${new Date(expiresAt).toISOString()} — not refreshing before then`);
     } else if (refreshIn <= 0) {
       // Inside the threshold, or past the expiry altogether — which is exactly what a
